@@ -50,6 +50,7 @@ mod fsutil;
 mod pubsub;
 mod rpcbind;
 mod utils;
+mod fuse_client;
 
 const LOCK_FILE: &str = "/tmp/anylinuxfs.lock";
 

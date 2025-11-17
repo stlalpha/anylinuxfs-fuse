@@ -22,6 +22,7 @@ use crate::utils::{script, script_output};
 mod kernel_cfg;
 mod utils;
 mod zfs;
+mod fuse_server;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]

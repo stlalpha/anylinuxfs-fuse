@@ -6,6 +6,7 @@ use std::{io, process::Child, time::Duration};
 use wait_timeout::ChildExt;
 
 pub mod log;
+pub mod fuse_protocol;
 
 pub fn path_safe_label_name(name: &str) -> Option<String> {
     let name_subst = name.replace("/", "-").replace(" ", "_").replace(":", "_");
