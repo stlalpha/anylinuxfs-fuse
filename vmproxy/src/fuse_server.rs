@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use common_utils::fuse_protocol::{
     DirEntry, FileAttr, FileType, Operation, Request, Response, ResponseData,
 };

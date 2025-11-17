@@ -50,6 +50,8 @@ struct Cli {
     host_rpcbind: bool,
     #[arg(short, long)]
     verbose: bool,
+    #[arg(long)]
+    use_fuse: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -667,7 +669,9 @@ fn run() -> anyhow::Result<()> {
     .map(|s| s.to_owned())
     .collect::<Vec<String>>();
 
-    init_network(&cli.bind_addr, cli.host_rpcbind).context("Failed to initialize network")?;
+    if !cli.use_fuse {
+        init_network(&cli.bind_addr, cli.host_rpcbind).context("Failed to initialize network")?;
+    }
 
     // list_dir(mount_point);
 
@@ -683,40 +687,47 @@ fn run() -> anyhow::Result<()> {
         println!("<anylinuxfs-mount:changed-to-ro>");
     }
 
-    let export_path = match nfs_export_override {
-        Some(path) if !path.is_empty() => path,
-        _ => mount_point,
-    };
+    // Only set up NFS exports if not using FUSE
+    let mount_point = if !cli.use_fuse {
+        let export_path = match nfs_export_override {
+            Some(path) if !path.is_empty() => path,
+            _ => mount_point,
+        };
 
-    let export_mode = if effective_read_only { "ro" } else { "rw" };
+        let export_mode = if effective_read_only { "ro" } else { "rw" };
 
-    let all_exports = if is_zfs {
-        let mut paths: Vec<_> = zfs_mountpoints.into_iter().map(|m| m.path).collect();
+        let all_exports = if is_zfs {
+            let mut paths: Vec<_> = zfs_mountpoints.into_iter().map(|m| m.path).collect();
 
-        if !paths.iter().any(|p| p == &export_path) {
-            paths.push(export_path);
+            if !paths.iter().any(|p| p == &export_path) {
+                paths.push(export_path.clone());
+            }
+
+            let mut exports = vec![];
+            for (i, p) in paths.into_iter().enumerate() {
+                let a = export_args_for_path(&p, export_mode, i)?;
+                exports.push((p, a));
+            }
+            exports
+        } else {
+            // single export
+            let export_args = export_args_for_path(&export_path, export_mode, 0)?;
+            vec![(export_path.clone(), export_args)]
+        };
+        let mut exports_content = String::new();
+
+        for (export_path, export_args) in &all_exports {
+            println!("<anylinuxfs-nfs-export:{}>", export_path);
+            exports_content += &format!("\"{}\"      *({})\n", export_path, export_args);
         }
 
-        let mut exports = vec![];
-        for (i, p) in paths.into_iter().enumerate() {
-            let a = export_args_for_path(&p, export_mode, i)?;
-            exports.push((p, a));
-        }
-        exports
+        fs::write("/etc/exports", exports_content).context("Failed to write to /etc/exports")?;
+        println!("Successfully initialized /etc/exports.");
+
+        export_path
     } else {
-        // single export
-        let export_args = export_args_for_path(&export_path, export_mode, 0)?;
-        vec![(export_path, export_args)]
+        mount_point
     };
-    let mut exports_content = String::new();
-
-    for (export_path, export_args) in &all_exports {
-        println!("<anylinuxfs-nfs-export:{}>", export_path);
-        exports_content += &format!("\"{}\"      *({})\n", export_path, export_args);
-    }
-
-    fs::write("/etc/exports", exports_content).context("Failed to write to /etc/exports")?;
-    println!("Successfully initialized /etc/exports.");
 
     // let curl_result = Command::new("curl")
     //     .arg("ifconfig.co")
@@ -733,22 +744,46 @@ fn run() -> anyhow::Result<()> {
     //     ));
     // }
 
-    match Command::new("/usr/local/bin/entrypoint.sh")
-        // .env("NFS_VERSION", "3")
-        // .env("NFS_DISABLE_VERSION_3", "1")
-        .spawn()
-    {
-        Ok(mut hnd) => {
-            if let Err(e) = wait_for_quit_cmd() {
-                eprintln!("Error while waiting for quit command: {:#}", e);
-            }
+    if cli.use_fuse {
+        // Use FUSE server instead of NFS
+        const FUSE_VSOCK_PORT: u32 = 12701;
+        println!("<anylinuxfs-fuse-port:{}>", FUSE_VSOCK_PORT);
 
-            if let Err(e) = terminate_child(&mut hnd, "entrypoint.sh") {
-                eprintln!("{:#}", e);
+        let fuse_server = fuse_server::FuseServer::new(mount_point.into(), FUSE_VSOCK_PORT);
+
+        // Run FUSE server in a separate thread
+        let fuse_handle = std::thread::spawn(move || {
+            if let Err(e) = fuse_server.run() {
+                eprintln!("FUSE server error: {:#}", e);
             }
+        });
+
+        // Wait for quit command
+        if let Err(e) = wait_for_quit_cmd() {
+            eprintln!("Error while waiting for quit command: {:#}", e);
         }
-        Err(e) => {
-            eprintln!("Failed to start entrypoint.sh: {:#}", e);
+
+        // FUSE server thread will be terminated when process exits
+        drop(fuse_handle);
+    } else {
+        // Use NFS server (legacy mode)
+        match Command::new("/usr/local/bin/entrypoint.sh")
+            // .env("NFS_VERSION", "3")
+            // .env("NFS_DISABLE_VERSION_3", "1")
+            .spawn()
+        {
+            Ok(mut hnd) => {
+                if let Err(e) = wait_for_quit_cmd() {
+                    eprintln!("Error while waiting for quit command: {:#}", e);
+                }
+
+                if let Err(e) = terminate_child(&mut hnd, "entrypoint.sh") {
+                    eprintln!("{:#}", e);
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to start entrypoint.sh: {:#}", e);
+            }
         }
     }
 

@@ -471,6 +471,7 @@ struct MountConfig {
     open_finder: bool,
     common: Config,
     custom_action: Option<String>,
+    use_fuse: bool,
 }
 
 impl MountConfig {
@@ -983,6 +984,7 @@ fn load_mount_config(cmd: MountCmd) -> anyhow::Result<MountConfig> {
         open_finder,
         common,
         custom_action,
+        use_fuse: true,  // Enable FUSE by default for testing
     })
 }
 
@@ -1081,7 +1083,18 @@ fn setup_vm(
                 true,
             )
         }
-        .context("Failed to add vsock port")?;
+        .context("Failed to add vsock port 12700")?;
+
+        // Add vsock port for FUSE server (port 12701)
+        unsafe {
+            bindings::krun_add_vsock_port2(
+                ctx,
+                12701,
+                CString::new(config.vsock_path.as_str()).unwrap().as_ptr(),
+                true,
+            )
+        }
+        .context("Failed to add vsock port 12701 for FUSE")?;
     }
 
     unsafe { bindings::krun_set_workdir(ctx, c"/".as_ptr()) }.context("Failed to set workdir")?;
@@ -1167,6 +1180,7 @@ fn start_vmproxy(
             .into_iter(),
     )
     .chain(config.verbose.then_some(c"-v".to_owned()).into_iter())
+    .chain(config.use_fuse.then_some(c"--use-fuse".to_owned()).into_iter())
     .collect();
 
     host_println!("vmproxy args: {:?}", &args);
@@ -2457,15 +2471,35 @@ impl AppRunner {
                     _ => format!("/mnt/{share_name}"),
                 };
 
-                let mount_result = mount_nfs(&share_path, &config);
+                let mount_result = if config.use_fuse {
+                    // Use FUSE mount
+                    match config.custom_mount_point.as_deref() {
+                        Some(mount_point) => {
+                            host_println!("Mounting via FUSE at {}", mount_point.display());
+                            fuse_client::mount_fuse(Path::new(&config.common.vsock_path), mount_point)
+                        }
+                        None => {
+                            Err(anyhow::anyhow!("FUSE mount requires a custom mount point"))
+                        }
+                    }
+                } else {
+                    mount_nfs(&share_path, &config)
+                };
                 match &mount_result {
+                    Ok(_) if config.use_fuse => host_println!("Requested FUSE mount"),
                     Ok(_) => host_println!("Requested NFS share mount"),
+                    Err(e) if config.use_fuse => host_eprintln!("Failed to request FUSE mount: {:#}", e),
                     Err(e) => host_eprintln!("Failed to request NFS mount: {:#}", e),
                 };
 
                 let mount_point_opt = if mount_result.is_ok() {
-                    let nfs_path = PathBuf::from(format!("localhost:{}", share_path));
-                    event_session.wait_for_mount(&nfs_path)
+                    if config.use_fuse {
+                        // For FUSE, we already know the mount point
+                        config.custom_mount_point.clone()
+                    } else {
+                        let nfs_path = PathBuf::from(format!("localhost:{}", share_path));
+                        event_session.wait_for_mount(&nfs_path)
+                    }
                 } else {
                     None
                 };
